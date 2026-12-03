@@ -62,7 +62,11 @@ jobs:
           log="$RUNNER_TEMP/othor-demo.log"
           trap 'rm -f "$log" "$RUNNER_TEMP/othor-cookies"' EXIT
           if ! make demo >"$log" 2>&1; then
-            grep -Ei 'error|failed|no matching|no solution' "$log" | grep -Eiv 'https?://|token|password|secret|/auth/|code arrives' | tail -12 || true
+            echo "Demo stopped after $(($(date +%s)-start)) seconds"
+            docker compose ps --all --format 'table {{.Service}}\t{{.State}}\t{{.Health}}'
+            # Limit diagnostics to the build and container status. Suppress credential-bearing lines.
+            sed -E 's!https?://[^[:space:]]+![URL omitted]!g' "$log" | grep -Eiv 'token|password|secret|/auth/|code arrives|cookie|authorization|api.key' | tail -45 || true
+            df -h .
             exit 1
           fi
           export START_SECONDS="$start"

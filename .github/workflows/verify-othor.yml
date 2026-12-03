@@ -1,0 +1,98 @@
+name: Verify Othor contribution
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/verify-othor.yml']
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: adityaharikumar/othor-ai
+          ref: fix/doctor-dotenv-ports
+          persist-credentials: false
+      - name: Record revision and environment
+        run: git rev-parse HEAD && docker --version && docker compose version
+      - name: Show doctor detecting conflicting configured ports
+        run: |
+          echo 'OTHOR_APP_PORT=8026' > .env
+          status=0
+          make doctor > /tmp/doctor-output 2>&1 || status=$?
+          cat /tmp/doctor-output
+          rm .env
+          test "$status" -ne 0 && grep -F 'is set twice' /tmp/doctor-output
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.7'
+      - run: uv sync --frozen
+      - name: Lint and type checks
+        id: static
+        run: make lint type
+      - name: Preflight regression suite
+        if: success() || failure()
+        run: uv run pytest --noconftest tests/unit/test_doctor.py -o addopts= -q
+      - name: Test prerequisites
+        if: success() || failure()
+        run: make css && uv run playwright install chromium
+      - name: Complete Docker-free test suite
+        if: success() || failure()
+        run: make test-fast
+  demo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: '0.13.7'
+      - name: Time the README demo from clone to authenticated brief
+        shell: bash
+        run: |
+          set -eu
+          start=$(date +%s)
+          . /etc/os-release
+          echo "$PRETTY_NAME"; docker --version; docker compose version
+          git clone https://github.com/othorai/othor-ai.git othor-ai
+          cd othor-ai
+          git rev-parse HEAD
+          umask 077
+          log="$RUNNER_TEMP/othor-demo.log"
+          trap 'rm -f "$log" "$RUNNER_TEMP/othor-cookies"' EXIT
+          if ! make demo >"$log" 2>&1; then
+            grep -Ei 'error|failed|no matching|no solution' "$log" | grep -Eiv 'https?://|token|password|secret|/auth/|code arrives' | tail -12 || true
+            exit 1
+          fi
+          export START_SECONDS="$start"
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, time
+          from html.parser import HTMLParser
+          from urllib.parse import urlsplit
+          tmp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          log = (tmp / 'othor-demo.log').read_text()
+          match = re.search(r'Open (http://[^\s]+/auth/demo\?t=[^\s]+)', log)
+          assert match, 'No demo sign-in link found'
+          url = urlsplit(match[1]); assert url.hostname.endswith('.localhost') and url.port == 8000
+          host = 'http://' + url.netloc
+          opts = ['curl','--silent','--show-error','--fail','--location','--resolve',f'{url.hostname}:8000:127.0.0.1','--cookie-jar',str(tmp/'othor-cookies'),'--cookie',str(tmp/'othor-cookies')]
+          # Never print the one-time URL or session cookie.
+          first = subprocess.run(opts+[match[1]], capture_output=True)
+          assert first.returncode == 0, 'Sign-in failed'
+          page = subprocess.run(opts+[host+'/brief'], capture_output=True, check=True).stdout.decode()
+          class Brief(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.main = False; self.text = []
+              def handle_starttag(self, tag, attrs):
+                  if tag == 'main': self.main = True
+              def handle_endtag(self, tag):
+                  if tag == 'main': self.main = False
+              def handle_data(self, data):
+                  if self.main and data.strip(): self.text.append(data.strip())
+          brief = Brief(); brief.feed(page)
+          clean = ' '.join(brief.text)
+          assert 'brief' in clean.lower() and len(clean) > 200, 'Brief content unavailable'
+          print('Clone to authenticated brief:', int(time.time())-int(os.environ['START_SECONDS']), 'seconds')
+          print('Sample Morning Brief:', clean[:1600])
+          PY
